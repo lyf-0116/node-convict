@@ -74,13 +74,16 @@ const custom_converters = new Map()
 const parsers_registry = {'*': JSON.parse}
 
 function flatten(obj, useProperties) {
+  // BFS implemented with an index over a plain array. Using `shift()` here
+  // would make flattening O(n^2) in the number of keys; indexed traversal
+  // keeps the whole parse+validate pipeline linear in the config size.
   const stack = Object.keys(obj)
   let key
 
   const entries = []
 
-  while (stack.length) {
-    key = stack.shift()
+  for (let stackIndex = 0; stackIndex < stack.length; stackIndex++) {
+    key = stack[stackIndex]
     let val = walk(obj, key)
     if (typeof val === 'object' && !Array.isArray(val) && val != null) {
       if (useProperties) {
@@ -128,6 +131,29 @@ function validate(instance, schema, strictValidation) {
   const flatInstance = flatten(instance)
   const flatSchema = flatten(schema._cvtProperties, true)
 
+  // A schema 'object' property (or any property whose default is an object)
+  // owns every flattened instance key located beneath it. Walk each instance
+  // key once: every time the current path segment matches an object property,
+  // mark the key as an object child. This is O(total path segments), i.e.
+  // linear in config size, rather than scanning every prefix for every key.
+  const objectPropertyNames = new Set()
+  Object.keys(flatSchema).forEach(function(name) {
+    const schemaItem = flatSchema[name]
+    if (schemaItem.format === 'object' || typeof schemaItem.default === 'object') {
+      objectPropertyNames.add(name)
+    }
+  })
+
+  const isNestedKeyOfObjectProperty = function(key) {
+    const segments = key.split('.')
+    for (let i = 1; i < segments.length; i++) {
+      if (objectPropertyNames.has(segments.slice(0, i).join('.'))) {
+        return true
+      }
+    }
+    return false
+  }
+
   Object.keys(flatSchema).forEach(function(name) {
     const schemaItem = flatSchema[name]
     let instanceItem = flatInstance[name]
@@ -149,14 +175,15 @@ function validate(instance, schema, strictValidation) {
     }
     delete flatInstance[name]
 
-    // ignore nested keys of schema 'object' properties
-    if (schemaItem.format === 'object' || typeof schemaItem.default === 'object') {
-      Object.keys(flatInstance)
-        .filter(function(key) {
-          return key.lastIndexOf(`${name}.`, 0) === 0
-        }).forEach(function(key) {
-          delete flatInstance[key]
-        })
+    // An empty string is not a usable value: reject it on required properties
+    // (properties without a default) and on properties explicitly marked
+    // `required`, so misconfigured env vars / file keys fail fast at startup
+    // instead of blowing up later at runtime.
+    if (instanceItem === '' &&
+        (schemaItem.required === true || !('default' in schemaItem))) {
+      errors.invalid_type.push(
+        new Error(`configuration param '${name}' must not be an empty string`))
+      return
     }
 
     if (!(typeof schemaItem.default === 'undefined' &&
@@ -169,6 +196,14 @@ function validate(instance, schema, strictValidation) {
     }
 
     return
+  })
+
+  // Remove every instance key that is a nested child of a schema 'object'
+  // property in a single O(n) pass (see objectPropertyNames above).
+  Object.keys(flatInstance).forEach(function(key) {
+    if (isNestedKeyOfObjectProperty(key)) {
+      delete flatInstance[key]
+    }
   })
 
   if (strictValidation) {
@@ -209,9 +244,15 @@ function normalizeSchema(name, node, props, fullName, env, argv, sensitive) {
     throw new Error(`'${fullName}': '${name}' is a reserved schema key`)
   }
 
-  // If the current schema node is not a config property (has no "default"), recursively normalize it.
+  // A plain object without any of the property-defining keys is a grouping
+  // node: recurse into it. Note that a leaf property may itself have no
+  // "default" (a required key), in which case it still carries format/env/arg
+  // metadata and must go through full normalization below.
   if (typeof node === 'object' && node !== null && !Array.isArray(node) &&
-    Object.keys(node).length > 0 && !('default' in node)) {
+    Object.keys(node).length > 0 &&
+    !('default' in node) &&
+    !('format' in node) && !('env' in node) && !('arg' in node) &&
+    !('doc' in node) && !('required' in node)) {
     props[name] = {
       _cvtProperties: {}
     }
@@ -342,7 +383,13 @@ function addDefaultValues(schema, c, instance) {
       addDefaultValues(p, kids, instance)
       c[name] = kids
     } else {
-      c[name] = coerce(name, cloneDeep(p.default), schema, instance)
+      // Only seed a value when the schema actually declares a default.
+      // Seeding `undefined` (or, previously, the schema node itself for
+      // shorthand properties without a default) made required keys appear
+      // present and let empty/missing values slip past validation.
+      if ('default' in p) {
+        c[name] = coerce(name, cloneDeep(p.default), schema, instance)
+      }
     }
   })
 }
@@ -367,6 +414,17 @@ function overlay(from, to, schema) {
       overlay(from[k], to[k], schema._cvtProperties[k])
     }
   })
+}
+
+// Re-apply environment variables and command line arguments. The precedence
+// between the four sources is fixed and predictable:
+//   default < config object/file (in load order) < env < argv
+// Re-running this only after all overlays are done guarantees a nested object
+// coming from a file can never silently clobber a leaf value that a higher
+// precedence source (env/argv) had already set.
+function applyExternalSources(o) {
+  importEnvironment(o)
+  importArguments(o)
 }
 
 function traverseSchema(schema, path) {
@@ -394,15 +452,57 @@ function getFormat(schema, path) {
     return o.format
   }
   if (o.default != null) {
+    if (Array.isArray(o.default)) {
+      // `typeof []` is 'object', which would otherwise route array values
+      // through JSON.parse instead of splitting them on commas.
+      return 'array'
+    }
     return typeof o.default
   }
+  // No default value: fall back to the declared format rather than giving up.
+  // Without this, string inputs (env vars / CLI args) for properties declared
+  // as e.g. `format: Array` with `default: null` were never coerced.
+  if (typeof o.format === 'function' && o.format.name) {
+    return o.format.name.toLowerCase()
+  }
   return null
+}
+
+// Explicit boolean parsing: only the conventional spellings of false/true are
+// accepted. A bare truthiness test would turn the string 'false' into true,
+// silently keeping switches enabled that were meant to be turned off.
+const BOOLEAN_FALSE = new Set(['false', '0', 'no', 'off'])
+const BOOLEAN_TRUE = new Set(['true', '1', 'yes', 'on'])
+
+function coerceBoolean(v) {
+  if (typeof v === 'boolean') {
+    return v
+  }
+  const normalized = String(v).trim().toLowerCase()
+  if (BOOLEAN_FALSE.has(normalized)) {
+    return false
+  }
+  if (BOOLEAN_TRUE.has(normalized)) {
+    return true
+  }
+  throw new Error(`cannot coerce ${JSON.stringify(v)} to a boolean; ` +
+    'use one of true/false, 1/0, yes/no, on/off')
 }
 
 function coerce(k, v, schema, instance) {
   const format = getFormat(schema, k)
 
-  if (typeof v === 'string') {
+  // An empty env/argv value for an array means an empty list, not a single
+  // empty-string element.
+  if (format === 'array' && v === '') {
+    return []
+  }
+
+  // An empty string is never a valid scalar representation: leave it
+  // untouched so that validation can report it (it is rejected for required
+  // properties) instead of having numeric/boolean parsing turn it into NaN or
+  // throw a low-level coercion error.
+  if (typeof v === 'string' && v !== '') {
     if (custom_converters.has(format)) {
       return custom_converters.get(format)(v, instance, k)
     }
@@ -413,8 +513,15 @@ function coerce(k, v, schema, instance) {
     case 'int': v = parseInt(v, 10); break
     case 'port_or_windows_named_pipe': v = isWindowsNamedPipe(v) ? v : parseInt(v, 10); break
     case 'number': v = parseFloat(v); break
-    case 'boolean': v = String(v).toLowerCase() !== 'false'; break
-    case 'array': v = v.split(','); break
+    case 'boolean': v = coerceBoolean(v); break
+    // Env vars and CLI args arrive as strings; a comma-separated value for an
+    // array property must be split into elements instead of staying a single
+    // string. Trim each element and drop empty ones (e.g. a trailing comma).
+    case 'array': v = v.split(',').map(function(item) {
+      return item.trim()
+    }).filter(function(item) {
+      return item !== ''
+    }); break
     case 'object': v = JSON.parse(v); break
     case 'regexp': v = new RegExp(v); break
     default:
@@ -583,9 +690,10 @@ const convict = function convict(def, opts) {
      */
     load: function(conf) {
       overlay(conf, this._instance, this._schema)
-      // environment and arguments always overrides config files
-      importEnvironment(rv)
-      importArguments(rv)
+      // Re-assert the fixed precedence default < file/object < env < argv
+      // after every merge, so nested objects from lower layers cannot leave
+      // higher-priority env/argv values in an indeterminate state.
+      applyExternalSources(rv)
       return this
     },
 
@@ -604,9 +712,9 @@ const convict = function convict(def, opts) {
           overlay(result, self._instance, self._schema)
         }
       })
-      // environment and arguments always overrides config files
-      importEnvironment(rv)
-      importArguments(rv)
+      // All files are overlaid first (later files win over earlier ones);
+      // env/argv are then applied exactly once on top of the merged result.
+      applyExternalSources(rv)
       return this
     },
 

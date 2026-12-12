@@ -316,6 +316,23 @@ For instance, values with the format `int`, `nat`, `port`, or `Number` will beco
 forward `parseInt` or `parseFloat`. `duration` and `timestamp` are also parse and converted into numbers,
 though they utilize [moment.js](http://momentjs.com/) for date parsing.
 
+Coercion always follows the type declared in the schema; values are never
+interpreted through JavaScript truthiness. Boolean properties accept the
+explicit spellings `true`/`false`, `1`/`0`, `yes`/`no` and `on`/`off`
+(case-insensitive), so the string `"false"` reliably turns into the boolean
+`false`. Any other string for a boolean property is a configuration error and
+throws instead of being silently treated as `true`.
+
+Array properties split a comma-separated string into elements
+(`"a,b,c"` becomes `["a", "b", "c"]`), whether the array type comes from an
+explicit `format: Array` or from an array default value. An empty string
+coerces to an empty array.
+
+An empty string is not considered a usable value: it is rejected during
+validation for any required property (a property declared without a
+`default`, or one explicitly marked `required: true`). Properties that do
+provide a default keep accepting an empty string as an intentional override.
+
 
 ### Precedence order
 
